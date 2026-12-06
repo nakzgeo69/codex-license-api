@@ -21,7 +21,6 @@ app.use('/api/', limiter);
 app.use('/get-latest-script', limiter);
 
 const ADMIN_PASSWORD = "CodexSquad101"; 
-// ✅ NAKA-HARDCODE NA ANG MONGODB URI PARA HINDI KA NA MAG-ENV VARIABLE
 const MONGO_URI = process.env.MONGO_URI || "mongodb+srv://geodevz69:geodevz69@cluster0.leanvjg.mongodb.net/?retryWrites=true&w=majority";
 
 mongoose.connect(MONGO_URI)
@@ -67,6 +66,7 @@ function normalizeHwid(h) {
     if (!h) return "";
     return String(h).trim().toLowerCase();
 }
+
 function isTempHwid(h) {
     if (!h) return true;
     const s = normalizeHwid(h);
@@ -108,7 +108,8 @@ app.post('/api/reseller-generate', async (req, res) => {
             duration: parseInt(duration), 
             unit, 
             source: "RESELLER",
-            resellerId: resellerKey 
+            resellerId: resellerKey,
+            hwid: resellerData.hwid // I-save din ang HWID ng reseller para madaling hanapin
         });
         await newKey.save();
 
@@ -118,7 +119,7 @@ app.post('/api/reseller-generate', async (req, res) => {
     }
 });
 
-// 3. CLIENT VERIFY (Timezone Adjusted for Script)
+// 3. CLIENT VERIFY
 app.post('/verify', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Data" });
@@ -135,7 +136,6 @@ app.post('/verify', async (req, res) => {
             keyData.status = "ACTIVE";
             await keyData.save();
             
-            // Convert to PHT (UTC+8)
             let phtExpires = new Date(keyData.expires.getTime() + (8 * 60 * 60 * 1000));
             let formattedExpires = phtExpires.toISOString().replace('Z', '');
 
@@ -158,7 +158,6 @@ app.post('/verify', async (req, res) => {
                 return res.status(403).json({ status: "expired", message: "Key expired" });
             }
 
-            // Convert to PHT (UTC+8)
             let phtExpires = new Date(keyData.expires.getTime() + (8 * 60 * 60 * 1000));
             let formattedExpires = phtExpires.toISOString().replace('Z', '');
 
@@ -169,7 +168,7 @@ app.post('/verify', async (req, res) => {
     }
 });
 
-// 4. RESELLER VERIFY (✅ AYOS NA: Papasok kahit magbago HWID, basta valid)
+// 4. RESELLER VERIFY (May Auto-Migrate)
 app.post('/verify-reseller', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Key or Device ID" });
@@ -184,17 +183,41 @@ app.post('/verify-reseller', async (req, res) => {
             keyData.expires = calculateExpiry(keyData.unit, keyData.duration);
             keyData.hwid = hwid;
             keyData.status = "ACTIVE";
-            keyData.resellerId = "Reseller"; 
+            keyData.resellerId = key; 
             await keyData.save();
         } 
         else if (keyData.status === "ACTIVE") {
-            // ✅ FIX: WALANG HWID MISMATCH ERROR DITO. Papapasukin natin kahit mag-refresh ang browser.
-            keyData.hwid = hwid; 
-            await keyData.save();
+            const savedHwid = normalizeHwid(keyData.hwid);
+            const incomingHwid = normalizeHwid(hwid);
 
+            if (savedHwid !== incomingHwid) {
+                if (isTempHwid(keyData.hwid)) {
+                    keyData.hwid = hwid;
+                    await keyData.save();
+                } else {
+                    keyData.hwid = hwid;
+                    await keyData.save();
+                }
+            }
             if (new Date() > keyData.expires) {
                 return res.status(403).json({ status: "expired", message: "Your Key Expired" });
             }
+        }
+
+        // ✅ AUTO-MIGRATE LOGIC
+        // Hanapin kung may lumang MAIN key na naka-lock sa HWID na 'to
+        const oldResellerKey = await LicenseKey.findOne({ 
+            hwid: hwid, 
+            source: "MAIN", 
+            key: { $ne: key } 
+        });
+
+        if (oldResellerKey) {
+            // Kung may nahanap, ilipat lahat ng RESELLER keys niya sa bagong KEY
+            await LicenseKey.updateMany(
+                { source: "RESELLER", resellerId: oldResellerKey.key },
+                { $set: { resellerId: key } }
+            );
         }
 
         return res.json({ status: "success", message: "Valid Key Found" });
@@ -220,17 +243,33 @@ app.get('/list', async (req, res) => {
     } catch (err) { res.status(500).json({ status: "error" }); }
 });
 
-// 6. LIST RESELLER KEYS
+// 6. LIST RESELLER KEYS (Inayos para sa HWID based search)
 app.get('/list-reseller', async (req, res) => {
     const { resellerKey } = req.query;
     if (!resellerKey) return res.status(400).json({ status: "error", message: "Missing Reseller Key" });
+    
     try {
-        const keys = await LicenseKey.find({ source: "RESELLER", resellerId: resellerKey }).select('key hwid status duration unit expires pausedTimeLeft createdAt source').lean();
+        // 1. Hanapin ang Reseller Key para makuha ang HWID
+        const resellerData = await LicenseKey.findOne({ key: resellerKey });
+        if (!resellerData) return res.status(404).json({ status: "error", message: "Reseller not found" });
+
+        // 2. Hanapin lahat ng generated keys na:
+        // - Pag-aari ng Reseller Key na 'to (resellerId)
+        // - O kaya, pag-aari ng HWID na 'to (para kahit magpalit ng key, makita pa rin)
+        const keys = await LicenseKey.find({ 
+            source: "RESELLER", 
+            $or: [
+                { resellerId: resellerKey },
+                { hwid: resellerData.hwid }
+            ]
+        }).select('key hwid status duration unit expires pausedTimeLeft createdAt source').lean();
+
         const formattedData = {};
         keys.forEach(k => {
             formattedData[k.key] = {
                 hwid: k.hwid, status: k.status, duration: k.duration, unit: k.unit,
-                expires: k.expires, pausedTimeLeft: k.pausedTimeLeft, createdAt: k.createdAt.getTime(), source: k.source
+                expires: k.expires, pausedTimeLeft: k.pausedTimeLeft, 
+                createdAt: k.createdAt.getTime(), source: k.source
             };
         });
         res.json(formattedData);
