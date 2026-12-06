@@ -62,7 +62,6 @@ function calculateExpiry(unit, duration) {
     return expires;
 }
 
-// ✅ HELPER PARA SA HWID
 function normalizeHwid(h) {
     if (!h) return "";
     return String(h).trim().toLowerCase();
@@ -118,7 +117,7 @@ app.post('/api/reseller-generate', async (req, res) => {
     }
 });
 
-// 3. CLIENT VERIFY 
+// 3. CLIENT VERIFY (Timezone Adjusted for Scripts)
 app.post('/verify', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Data" });
@@ -134,7 +133,12 @@ app.post('/verify', async (req, res) => {
             keyData.hwid = hwid; 
             keyData.status = "ACTIVE";
             await keyData.save();
-            return res.json({ status: "success", message: "Key activated!", expires: keyData.expires });
+            
+            // ✅ I-convert sa PHT (UTC+8) at alisin ang 'Z' para maintindihan ng script
+            let phtExpires = new Date(keyData.expires.getTime() + (8 * 60 * 60 * 1000));
+            let formattedExpires = phtExpires.toISOString().replace('Z', '');
+
+            return res.json({ status: "success", message: "Key activated!", expires: formattedExpires });
         }
 
         if (keyData.status === "ACTIVE") {
@@ -152,8 +156,12 @@ app.post('/verify', async (req, res) => {
             if (new Date() > keyData.expires) {
                 return res.status(403).json({ status: "expired", message: "Key expired" });
             }
-            // ✅ Ibinabalik na natin ang tamang ISO string para mabasa ng script
-            return res.json({ status: "success", message: "Valid", expires: keyData.expires.toISOString() });
+
+            // ✅ I-convert sa PHT
+            let phtExpires = new Date(keyData.expires.getTime() + (8 * 60 * 60 * 1000));
+            let formattedExpires = phtExpires.toISOString().replace('Z', '');
+
+            return res.json({ status: "success", message: "Valid", expires: formattedExpires });
         }
     } catch (err) {
         res.status(500).json({ status: "error", message: "Server Error" });
