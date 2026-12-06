@@ -21,7 +21,9 @@ app.use('/api/', limiter);
 app.use('/get-latest-script', limiter);
 
 const ADMIN_PASSWORD = "CodexSquad101"; 
-const MONGO_URI = process.env.MONGO_URI; 
+
+// ✅ NAKA-HARDCODE NA ANG MONGODB URI
+const MONGO_URI = process.env.MONGO_URI || "mongodb+srv://geodevz69:geodevz69@cluster0.leanvjg.mongodb.net/?retryWrites=true&w=majority";
 
 mongoose.connect(MONGO_URI)
   .then(() => console.log('✅ Connected to MongoDB Atlas!'))
@@ -62,6 +64,7 @@ function calculateExpiry(unit, duration) {
     return expires;
 }
 
+// ✅ HELPER PARA SA HWID
 function normalizeHwid(h) {
     if (!h) return "";
     return String(h).trim().toLowerCase();
@@ -117,7 +120,7 @@ app.post('/api/reseller-generate', async (req, res) => {
     }
 });
 
-// 3. CLIENT VERIFY (Timezone Adjusted for Scripts)
+// 3. CLIENT VERIFY (Timezone Adjusted)
 app.post('/verify', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Data" });
@@ -134,7 +137,7 @@ app.post('/verify', async (req, res) => {
             keyData.status = "ACTIVE";
             await keyData.save();
             
-            // ✅ I-convert sa PHT (UTC+8) at alisin ang 'Z' para maintindihan ng script
+            // Convert to PHT (UTC+8)
             let phtExpires = new Date(keyData.expires.getTime() + (8 * 60 * 60 * 1000));
             let formattedExpires = phtExpires.toISOString().replace('Z', '');
 
@@ -157,7 +160,7 @@ app.post('/verify', async (req, res) => {
                 return res.status(403).json({ status: "expired", message: "Key expired" });
             }
 
-            // ✅ I-convert sa PHT
+            // Convert to PHT (UTC+8)
             let phtExpires = new Date(keyData.expires.getTime() + (8 * 60 * 60 * 1000));
             let formattedExpires = phtExpires.toISOString().replace('Z', '');
 
