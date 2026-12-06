@@ -3,8 +3,7 @@ const path = require('path');
 const mongoose = require('mongoose');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
-const fs = require('fs');
-const crypto = require('crypto');
+const fs = require('fs'); 
 const app = express();
 
 app.use(cors());
@@ -21,8 +20,8 @@ app.use('/verify-reseller', limiter);
 app.use('/api/', limiter);
 app.use('/get-latest-script', limiter);
 
-const ADMIN_PASSWORD = "CodexSquad101";
-const MONGO_URI = process.env.MONGO_URI;
+const ADMIN_PASSWORD = "CodexSquad101"; 
+const MONGO_URI = process.env.MONGO_URI; 
 
 mongoose.connect(MONGO_URI)
   .then(() => console.log('✅ Connected to MongoDB Atlas!'))
@@ -63,13 +62,11 @@ function calculateExpiry(unit, duration) {
     return expires;
 }
 
-// ✅ HWID NORMALIZER — para consistent ang comparison
+// ✅ HELPER PARA SA HWID
 function normalizeHwid(h) {
     if (!h) return "";
     return String(h).trim().toLowerCase();
 }
-
-// ✅ Check kung ang saved HWID ay temporary/fallback (pwedeng i-rebind)
 function isTempHwid(h) {
     if (!h) return true;
     const s = normalizeHwid(h);
@@ -106,12 +103,12 @@ app.post('/api/reseller-generate', async (req, res) => {
         if (resellerData.status === "ACTIVE" && new Date() > resellerData.expires) return res.status(403).json({ status: "error", message: "Your Key Expired" });
 
         const key = `CODEX-${generateRandomString(4)}-${generateRandomString(4)}`;
-        const newKey = new LicenseKey({
-            key,
-            duration: parseInt(duration),
-            unit,
+        const newKey = new LicenseKey({ 
+            key, 
+            duration: parseInt(duration), 
+            unit, 
             source: "RESELLER",
-            resellerId: resellerKey
+            resellerId: resellerKey 
         });
         await newKey.save();
 
@@ -121,7 +118,7 @@ app.post('/api/reseller-generate', async (req, res) => {
     }
 });
 
-// 3. CLIENT VERIFY (FIXED: normalize + fallback rebind)
+// 3. CLIENT VERIFY 
 app.post('/verify', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Data" });
@@ -134,7 +131,7 @@ app.post('/verify', async (req, res) => {
 
         if (keyData.status === "UNUSED") {
             keyData.expires = calculateExpiry(keyData.unit, keyData.duration);
-            keyData.hwid = hwid;
+            keyData.hwid = hwid; 
             keyData.status = "ACTIVE";
             await keyData.save();
             return res.json({ status: "success", message: "Key activated!", expires: keyData.expires });
@@ -152,18 +149,18 @@ app.post('/verify', async (req, res) => {
                     return res.status(403).json({ status: "hwid_mismatch", message: "Key locked to another device" });
                 }
             }
-
             if (new Date() > keyData.expires) {
                 return res.status(403).json({ status: "expired", message: "Key expired" });
             }
-            return res.json({ status: "success", message: "Valid", expires: keyData.expires });
+            // ✅ Ibinabalik na natin ang tamang ISO string para mabasa ng script
+            return res.json({ status: "success", message: "Valid", expires: keyData.expires.toISOString() });
         }
     } catch (err) {
         res.status(500).json({ status: "error", message: "Server Error" });
     }
 });
 
-// 4. RESELLER VERIFY (FIXED: normalize + fallback rebind)
+// 4. RESELLER VERIFY
 app.post('/verify-reseller', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Key or Device ID" });
@@ -178,9 +175,9 @@ app.post('/verify-reseller', async (req, res) => {
             keyData.expires = calculateExpiry(keyData.unit, keyData.duration);
             keyData.hwid = hwid;
             keyData.status = "ACTIVE";
-            keyData.resellerId = "Reseller";
+            keyData.resellerId = "Reseller"; 
             await keyData.save();
-        }
+        } 
         else if (keyData.status === "ACTIVE") {
             const savedHwid = normalizeHwid(keyData.hwid);
             const incomingHwid = normalizeHwid(hwid);
@@ -193,7 +190,6 @@ app.post('/verify-reseller', async (req, res) => {
                     return res.status(403).json({ status: "error", message: "Key locked to another device/browser." });
                 }
             }
-
             if (new Date() > keyData.expires) {
                 return res.status(403).json({ status: "expired", message: "Your Key Expired" });
             }
@@ -215,7 +211,7 @@ app.get('/list', async (req, res) => {
             formattedData[k.key] = {
                 hwid: k.hwid, status: k.status, duration: k.duration, unit: k.unit,
                 expires: k.expires, pausedTimeLeft: k.pausedTimeLeft, createdAt: k.createdAt.getTime(),
-                source: k.source || "MAIN", resellerIp: null, resellerId: k.resellerId
+                source: k.source || "MAIN", resellerIp: null, resellerId: k.resellerId 
             };
         });
         res.json(formattedData);
@@ -274,7 +270,7 @@ app.get('/delete', async (req, res) => {
     } catch (err) { res.status(500).json({ status: "error" }); }
 });
 
-// 9. GET LATEST SCRIPT (FIXED: normalize + fallback rebind)
+// 9. GET LATEST SCRIPT
 app.post('/get-latest-script', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Data" });
@@ -286,8 +282,7 @@ app.post('/get-latest-script', async (req, res) => {
 
         if (keyData.status === "UNUSED") {
             keyData.expires = calculateExpiry(keyData.unit, keyData.duration);
-            keyData.hwid = hwid;
-            keyData.status = "ACTIVE";
+            keyData.hwid = hwid; keyData.status = "ACTIVE";
             await keyData.save();
         } else if (keyData.status === "ACTIVE") {
             const savedHwid = normalizeHwid(keyData.hwid);
@@ -301,10 +296,7 @@ app.post('/get-latest-script', async (req, res) => {
                     return res.status(403).json({ status: "error", message: "Key locked" });
                 }
             }
-
-            if (new Date() > keyData.expires) {
-                return res.status(403).json({ status: "error", message: "Key expired" });
-            }
+            if (new Date() > keyData.expires) return res.status(403).json({ status: "error", message: "Key expired" });
         }
 
         const scriptPath = path.join(__dirname, 'latest_script.lua');
