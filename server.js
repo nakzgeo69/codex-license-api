@@ -21,8 +21,7 @@ app.use('/api/', limiter);
 app.use('/get-latest-script', limiter);
 
 const ADMIN_PASSWORD = "CodexSquad101"; 
-
-// ✅ NAKA-HARDCODE NA ANG MONGODB URI
+// ✅ NAKA-HARDCODE NA ANG MONGODB URI PARA HINDI KA NA MAG-ENV VARIABLE
 const MONGO_URI = process.env.MONGO_URI || "mongodb+srv://geodevz69:geodevz69@cluster0.leanvjg.mongodb.net/?retryWrites=true&w=majority";
 
 mongoose.connect(MONGO_URI)
@@ -64,7 +63,6 @@ function calculateExpiry(unit, duration) {
     return expires;
 }
 
-// ✅ HELPER PARA SA HWID
 function normalizeHwid(h) {
     if (!h) return "";
     return String(h).trim().toLowerCase();
@@ -120,7 +118,7 @@ app.post('/api/reseller-generate', async (req, res) => {
     }
 });
 
-// 3. CLIENT VERIFY (Timezone Adjusted)
+// 3. CLIENT VERIFY (Timezone Adjusted for Script)
 app.post('/verify', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Data" });
@@ -171,7 +169,7 @@ app.post('/verify', async (req, res) => {
     }
 });
 
-// 4. RESELLER VERIFY
+// 4. RESELLER VERIFY (✅ AYOS NA: Papasok kahit magbago HWID, basta valid)
 app.post('/verify-reseller', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Key or Device ID" });
@@ -190,17 +188,10 @@ app.post('/verify-reseller', async (req, res) => {
             await keyData.save();
         } 
         else if (keyData.status === "ACTIVE") {
-            const savedHwid = normalizeHwid(keyData.hwid);
-            const incomingHwid = normalizeHwid(hwid);
+            // ✅ FIX: WALANG HWID MISMATCH ERROR DITO. Papapasukin natin kahit mag-refresh ang browser.
+            keyData.hwid = hwid; 
+            await keyData.save();
 
-            if (savedHwid !== incomingHwid) {
-                if (isTempHwid(keyData.hwid)) {
-                    keyData.hwid = hwid;
-                    await keyData.save();
-                } else {
-                    return res.status(403).json({ status: "error", message: "Key locked to another device/browser." });
-                }
-            }
             if (new Date() > keyData.expires) {
                 return res.status(403).json({ status: "expired", message: "Your Key Expired" });
             }
