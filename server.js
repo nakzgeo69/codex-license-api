@@ -8,30 +8,36 @@ const fs = require('fs');
 const app = express();
 
 // ============================================================
-// CONFIG — ENV VARS (with safe fallbacks para hindi mag-break)
+// 1. CRITICAL FIX PARA SA RENDER (X-Forwarded-For / Rate Limit)
+// ============================================================
+app.set('trust proxy', 1);
+
+// ============================================================
+// 2. CONFIG & ENV VARS
 // ============================================================
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "CodexSquad101";
 const MONGO_URI = process.env.MONGO_URI || "mongodb+srv://geodevz69:geodevz69@cluster0.leanvjg.mongodb.net/?retryWrites=true&w=majority";
-
-// ⚠️ IMPORTANT: I-set ang ADMIN_PASSWORD at MONGO_URI sa Render env vars
-// ⚠️ I-rotate ang MongoDB password ASAP (naka-leak na sa code)
 
 app.use(cors());
 app.use(express.json({ limit: '10kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ============================================================
-// RATE LIMITING
+// 3. RATE LIMITING
 // ============================================================
 const limiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 200,
+    standardHeaders: true,
+    legacyHeaders: false,
     message: { status: "error", message: "Too many requests, please try again later." }
 });
 
 const adminLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 100,
+    standardHeaders: true,
+    legacyHeaders: false,
     message: { status: "error", message: "Too many admin requests." }
 });
 
@@ -46,7 +52,7 @@ app.use('/delete', adminLimiter);
 app.use('/list-reseller', adminLimiter);
 
 // ============================================================
-// MONGODB
+// 4. MONGODB CONNECTION & SCHEMA
 // ============================================================
 mongoose.connect(MONGO_URI)
   .then(() => console.log('✅ Connected to MongoDB Atlas!'))
@@ -65,17 +71,15 @@ const keySchema = new mongoose.Schema({
     resellerId: { type: String, default: null, index: true }
 });
 
-// Additional indexes for performance
 keySchema.index({ source: 1, resellerId: 1 });
 keySchema.index({ hwid: 1 });
 
 const LicenseKey = mongoose.model('LicenseKey', keySchema);
 
 // ============================================================
-// HELPERS
+// 5. HELPER FUNCTIONS
 // ============================================================
 function generateRandomString(length) {
-    // Cryptographically secure random
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
     const bytes = crypto.randomBytes(length);
     let result = '';
@@ -101,7 +105,6 @@ function normalizeHwid(h) {
     return String(h).trim().toLowerCase();
 }
 
-// Fixed: exact match lang, huwag includes("nil") para hindi false positive
 function isTempHwid(h) {
     if (!h) return true;
     const s = normalizeHwid(h);
@@ -150,8 +153,10 @@ function formatExpiryPHT(expires) {
 }
 
 // ============================================================
-// 1. MAIN GENERATE (Admin)
+// 6. API ENDPOINTS
 // ============================================================
+
+// 1. MAIN GENERATE
 app.get('/generate', async (req, res) => {
     const { password, duration, unit } = req.query;
     if (!safeCompare(password, ADMIN_PASSWORD)) {
@@ -164,7 +169,6 @@ app.get('/generate', async (req, res) => {
     }
 
     try {
-        // Retry on collision
         let key, newKey;
         for (let attempt = 0; attempt < 5; attempt++) {
             key = `CODEX-${generateRandomString(4)}-${generateRandomString(4)}`;
@@ -178,7 +182,7 @@ app.get('/generate', async (req, res) => {
                 await newKey.save();
                 return res.json({ status: "success", key: key });
             } catch (err) {
-                if (err.code === 11000) continue; // duplicate, retry
+                if (err.code === 11000) continue;
                 throw err;
             }
         }
@@ -189,9 +193,7 @@ app.get('/generate', async (req, res) => {
     }
 });
 
-// ============================================================
-// 2. RESELLER GENERATE (FIXED — huwag i-lock sa HWID ng reseller)
-// ============================================================
+// 2. RESELLER GENERATE
 app.post('/api/reseller-generate', async (req, res) => {
     const { resellerKey, duration, unit } = req.body;
     if (!resellerKey || !duration || !unit) {
@@ -218,9 +220,6 @@ app.post('/api/reseller-generate', async (req, res) => {
             return res.status(403).json({ status: "error", message: "Your Key Expired" });
         }
 
-        // ✅ FIXED: Huwag i-set ang hwid sa generated key
-        // Ang generated key ay para sa END USER, hindi sa reseller
-        // Dapat UNUSED at walang HWID hanggang mag-first verify ang end user
         let key, newKey;
         for (let attempt = 0; attempt < 5; attempt++) {
             key = `CODEX-${generateRandomString(4)}-${generateRandomString(4)}`;
@@ -230,7 +229,6 @@ app.post('/api/reseller-generate', async (req, res) => {
                 unit: validation.unit, 
                 source: "RESELLER",
                 resellerId: resellerKey
-                // hwid: default "WALA_PA" — para sa end user
             });
             try {
                 await newKey.save();
@@ -247,9 +245,7 @@ app.post('/api/reseller-generate', async (req, res) => {
     }
 });
 
-// ============================================================
 // 3. CLIENT VERIFY
-// ============================================================
 app.post('/verify', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) {
@@ -277,7 +273,7 @@ app.post('/verify', async (req, res) => {
             keyData.expires = calculateExpiry(keyData.unit, keyData.duration);
             keyData.hwid = normalizeHwid(hwid);
             keyData.status = "ACTIVE";
-            keyData.resellerId = key; // ✅ set resellerId para sa /list-reseller
+            if (!keyData.resellerId) keyData.resellerId = key;
             await keyData.save();
 
             return res.json({ 
@@ -296,7 +292,6 @@ app.post('/verify', async (req, res) => {
                     keyData.hwid = incomingHwid;
                     await keyData.save();
                 } else {
-                    console.warn(`HWID mismatch for key ${key}: saved=${savedHwid}, incoming=${incomingHwid}`);
                     return res.status(403).json({ status: "hwid_mismatch", message: "Key locked to another device" });
                 }
             }
@@ -321,9 +316,7 @@ app.post('/verify', async (req, res) => {
     }
 });
 
-// ============================================================
-// 4. RESELLER VERIFY (FIXED — HWID lock, no overwrite)
-// ============================================================
+// 4. RESELLER VERIFY
 app.post('/verify-reseller', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) {
@@ -360,12 +353,10 @@ app.post('/verify-reseller', async (req, res) => {
             const savedHwid = normalizeHwid(keyData.hwid);
 
             if (savedHwid !== incomingHwid) {
-                // ✅ FIXED: Huwag i-overwrite ang HWID kung may existing na
                 if (isTempHwid(keyData.hwid)) {
                     keyData.hwid = incomingHwid;
                     await keyData.save();
                 } else {
-                    console.warn(`Reseller HWID mismatch for key ${key}: saved=${savedHwid}, incoming=${incomingHwid}`);
                     return res.status(403).json({ status: "hwid_mismatch", message: "Key locked to another device" });
                 }
             }
@@ -379,7 +370,6 @@ app.post('/verify-reseller', async (req, res) => {
             return res.status(403).json({ status: "error", message: "Invalid key status" });
         }
 
-        // ✅ AUTO-MIGRATE (fixed: normalized HWID + only active expired old keys)
         const oldResellerKey = await LicenseKey.findOne({ 
             hwid: incomingHwid, 
             source: "MAIN", 
@@ -388,7 +378,6 @@ app.post('/verify-reseller', async (req, res) => {
         });
 
         if (oldResellerKey) {
-            console.log(`Auto-migrating reseller keys: ${oldResellerKey.key} -> ${key}`);
             await LicenseKey.updateMany(
                 { source: "RESELLER", resellerId: oldResellerKey.key },
                 { $set: { resellerId: key } }
@@ -402,9 +391,7 @@ app.post('/verify-reseller', async (req, res) => {
     }
 });
 
-// ============================================================
-// 5. LIST ALL KEYS (Admin)
-// ============================================================
+// 5. LIST ALL KEYS
 app.get('/list', async (req, res) => {
     if (!safeCompare(req.query.password, ADMIN_PASSWORD)) {
         return res.status(401).json({ status: "error", message: "Invalid Admin Password" });
@@ -434,9 +421,7 @@ app.get('/list', async (req, res) => {
     }
 });
 
-// ============================================================
-// 6. LIST RESELLER KEYS (FIXED — huwag i-leak ang ibang keys)
-// ============================================================
+// 6. LIST RESELLER KEYS
 app.get('/list-reseller', async (req, res) => {
     const { resellerKey } = req.query;
     if (!resellerKey) {
@@ -449,7 +434,6 @@ app.get('/list-reseller', async (req, res) => {
             return res.status(404).json({ status: "error", message: "Reseller not found" });
         }
 
-        // ✅ FIXED: Gamitin lang ang resellerId (huwag hwid) para walang leak
         const keys = await LicenseKey.find({ 
             source: "RESELLER", 
             resellerId: resellerKey
@@ -475,9 +459,7 @@ app.get('/list-reseller', async (req, res) => {
     }
 });
 
-// ============================================================
-// 7. TOGGLE PAUSE (FIXED — handle EXPIRED, null pausedTimeLeft)
-// ============================================================
+// 7. TOGGLE PAUSE
 app.get('/toggle-pause', async (req, res) => {
     const { password, key } = req.query;
     if (!safeCompare(password, ADMIN_PASSWORD)) {
@@ -520,9 +502,7 @@ app.get('/toggle-pause', async (req, res) => {
     }
 });
 
-// ============================================================
-// 8. DELETE KEY (FIXED — cascade delete reseller keys)
-// ============================================================
+// 8. DELETE KEY
 app.get('/delete', async (req, res) => {
     const { password, key } = req.query;
     if (!safeCompare(password, ADMIN_PASSWORD)) {
@@ -538,13 +518,11 @@ app.get('/delete', async (req, res) => {
             return res.status(404).json({ status: "error", message: "Not found" });
         }
 
-        // ✅ FIXED: Cascade delete reseller keys kung MAIN key
         if (keyData.source === "MAIN") {
-            const deletedReseller = await LicenseKey.deleteMany({ 
+            await LicenseKey.deleteMany({ 
                 source: "RESELLER", 
                 resellerId: key 
             });
-            console.log(`Cascade deleted ${deletedReseller.deletedCount} reseller keys for ${key}`);
         }
 
         await LicenseKey.findOneAndDelete({ key: key });
@@ -555,9 +533,7 @@ app.get('/delete', async (req, res) => {
     }
 });
 
-// ============================================================
-// 9. GET LATEST SCRIPT (FIXED — base64 encode)
-// ============================================================
+// 9. GET LATEST SCRIPT
 app.post('/get-latest-script', async (req, res) => {
     const { key, hwid } = req.body;
     if (!key || !hwid) {
@@ -585,7 +561,6 @@ app.post('/get-latest-script', async (req, res) => {
             await keyData.save();
         } else if (keyData.status === "ACTIVE") {
             const savedHwid = normalizeHwid(keyData.hwid);
-
             if (savedHwid !== incomingHwid) {
                 if (isTempHwid(keyData.hwid)) {
                     keyData.hwid = incomingHwid;
@@ -618,7 +593,7 @@ app.post('/get-latest-script', async (req, res) => {
 });
 
 // ============================================================
-// HEALTH CHECK
+// 7. HEALTH CHECK & ERROR HANDLERS
 // ============================================================
 app.get('/health', (req, res) => {
     res.json({ 
@@ -628,27 +603,16 @@ app.get('/health', (req, res) => {
     });
 });
 
-// ============================================================
-// GLOBAL ERROR HANDLER
-// ============================================================
 app.use((err, req, res, next) => {
     console.error("Unhandled error:", err);
     res.status(500).json({ status: "error", message: "Internal Server Error" });
 });
 
-// ============================================================
-// PROCESS HANDLERS
-// ============================================================
-process.on('unhandledRejection', (err) => {
-    console.error('Unhandled Rejection:', err);
-});
-
-process.on('uncaughtException', (err) => {
-    console.error('Uncaught Exception:', err);
-});
+process.on('unhandledRejection', (err) => console.error('Unhandled Rejection:', err));
+process.on('uncaughtException', (err) => console.error('Uncaught Exception:', err));
 
 // ============================================================
-// START SERVER
+// 8. START SERVER
 // ============================================================
 const PORT = process.env.PORT || 10000;
 const server = app.listen(PORT, () => console.log(`🚀 Main Server running on port ${PORT}`));
