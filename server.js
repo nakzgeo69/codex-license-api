@@ -7,24 +7,21 @@ const crypto = require('crypto');
 const fs = require('fs');
 const app = express();
 
-// ============================================================
-// 1. CRITICAL FIX PARA SA RENDER (X-Forwarded-For / Rate Limit)
-// ============================================================
 app.set('trust proxy', 1);
 
-// ============================================================
-// 2. CONFIG & ENV VARS
-// ============================================================
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "CodexSquad101";
 const MONGO_URI = process.env.MONGO_URI || "mongodb+srv://geodevz69:geodevz69@cluster0.leanvjg.mongodb.net/?retryWrites=true&w=majority";
+
+// ✅ DEV HWID WHITELIST (ikaw bilang owner)
+const DEV_HWIDS = ["web-aid-b5b7b821413af912"];
+
+// ✅ Expected script hash (i-compute mo sa codex_mlbb.lua)
+const SCRIPT_HASH = "abc123def456"; // <-- PALITAN ITO
 
 app.use(cors());
 app.use(express.json({ limit: '10kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// ============================================================
-// 3. RATE LIMITING
-// ============================================================
 const limiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 200,
@@ -51,9 +48,6 @@ app.use('/toggle-pause', adminLimiter);
 app.use('/delete', adminLimiter);
 app.use('/list-reseller', adminLimiter);
 
-// ============================================================
-// 4. MONGODB CONNECTION & SCHEMA
-// ============================================================
 mongoose.connect(MONGO_URI)
   .then(() => console.log('✅ Connected to MongoDB Atlas!'))
   .catch(err => console.error('❌ MongoDB connection error:', err));
@@ -68,7 +62,9 @@ const keySchema = new mongoose.Schema({
     pausedTimeLeft: { type: Number, default: null },
     createdAt: { type: Date, default: Date.now },
     source: { type: String, default: "MAIN" },
-    resellerId: { type: String, default: null, index: true }
+    resellerId: { type: String, default: null, index: true },
+    sessionToken: { type: String, default: null },
+    role: { type: String, default: "user" }
 });
 
 keySchema.index({ source: 1, resellerId: 1 });
@@ -76,9 +72,6 @@ keySchema.index({ hwid: 1 });
 
 const LicenseKey = mongoose.model('LicenseKey', keySchema);
 
-// ============================================================
-// 5. HELPER FUNCTIONS
-// ============================================================
 function generateRandomString(length) {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
     const bytes = crypto.randomBytes(length);
@@ -108,15 +101,9 @@ function normalizeHwid(h) {
 function isTempHwid(h) {
     if (!h) return true;
     const s = normalizeHwid(h);
-    return s === "" 
-        || s === "wala_pa" 
-        || s === "null" 
-        || s === "undefined"
-        || s === "unknown"
-        || s === "web-nil-nil-nil" 
-        || s === "web-nil-true-nil" 
-        || s === "web-nil-false-nil"
-        || s.startsWith("web-fallback-")
+    return s === "" || s === "wala_pa" || s === "null" || s === "undefined"
+        || s === "unknown" || s === "web-nil-nil-nil" || s === "web-nil-true-nil"
+        || s === "web-nil-false-nil" || s.startsWith("web-fallback-")
         || s.startsWith("web-uid-");
 }
 
@@ -125,12 +112,8 @@ const ALLOWED_UNITS = ['seconds', 'minutes', 'hours', 'days', 'months', 'years']
 function validateDurationUnit(duration, unit) {
     if (!duration || !unit) return { ok: false, message: "Missing duration or unit" };
     const dur = parseInt(duration, 10);
-    if (!Number.isFinite(dur) || dur <= 0 || dur > 3650) {
-        return { ok: false, message: "Invalid duration (must be 1-3650)" };
-    }
-    if (!ALLOWED_UNITS.includes(unit)) {
-        return { ok: false, message: "Invalid unit" };
-    }
+    if (!Number.isFinite(dur) || dur <= 0 || dur > 3650) return { ok: false, message: "Invalid duration (must be 1-3650)" };
+    if (!ALLOWED_UNITS.includes(unit)) return { ok: false, message: "Invalid unit" };
     return { ok: true, duration: dur, unit };
 }
 
@@ -139,11 +122,7 @@ function safeCompare(a, b) {
     const bufA = Buffer.from(String(a));
     const bufB = Buffer.from(String(b));
     if (bufA.length !== bufB.length) return false;
-    try {
-        return crypto.timingSafeEqual(bufA, bufB);
-    } catch (e) {
-        return false;
-    }
+    try { return crypto.timingSafeEqual(bufA, bufB); } catch (e) { return false; }
 }
 
 function formatExpiryPHT(expires) {
@@ -152,9 +131,21 @@ function formatExpiryPHT(expires) {
     return phtExpires.toISOString().replace('Z', '');
 }
 
-// ============================================================
-// 6. API ENDPOINTS
-// ============================================================
+// ✅ Generate session token + role + features
+function buildProtectionPayload(keyData, hwid) {
+    const normHwid = normalizeHwid(hwid);
+    const role = DEV_HWIDS.includes(normHwid) ? "dev" : "user";
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    const features = role === "dev"
+        ? ["drone", "maphack", "clear", "dev"]
+        : ["drone", "maphack", "clear"];
+    return {
+        role,
+        session_token: sessionToken,
+        script_hash: SCRIPT_HASH,
+        features
+    };
+}
 
 // 1. MAIN GENERATE
 app.get('/generate', async (req, res) => {
@@ -162,29 +153,16 @@ app.get('/generate', async (req, res) => {
     if (!safeCompare(password, ADMIN_PASSWORD)) {
         return res.status(401).json({ status: "error", message: "Invalid Admin Password" });
     }
-
     const validation = validateDurationUnit(duration, unit);
-    if (!validation.ok) {
-        return res.status(400).json({ status: "error", message: validation.message });
-    }
+    if (!validation.ok) return res.status(400).json({ status: "error", message: validation.message });
 
     try {
         let key, newKey;
         for (let attempt = 0; attempt < 5; attempt++) {
             key = `CODEX-${generateRandomString(4)}-${generateRandomString(4)}`;
-            newKey = new LicenseKey({ 
-                key, 
-                duration: validation.duration, 
-                unit: validation.unit, 
-                source: "MAIN" 
-            });
-            try {
-                await newKey.save();
-                return res.json({ status: "success", key: key });
-            } catch (err) {
-                if (err.code === 11000) continue;
-                throw err;
-            }
+            newKey = new LicenseKey({ key, duration: validation.duration, unit: validation.unit, source: "MAIN" });
+            try { await newKey.save(); return res.json({ status: "success", key: key }); }
+            catch (err) { if (err.code === 11000) continue; throw err; }
         }
         return res.status(500).json({ status: "error", message: "Failed to generate unique key" });
     } catch (err) {
@@ -199,23 +177,16 @@ app.post('/api/reseller-generate', async (req, res) => {
     if (!resellerKey || !duration || !unit) {
         return res.status(400).json({ status: "error", message: "Missing required fields" });
     }
-
     const validation = validateDurationUnit(duration, unit);
-    if (!validation.ok) {
-        return res.status(400).json({ status: "error", message: validation.message });
-    }
+    if (!validation.ok) return res.status(400).json({ status: "error", message: validation.message });
 
     try {
         const resellerData = await LicenseKey.findOne({ key: resellerKey });
         if (!resellerData || resellerData.source !== "MAIN") {
             return res.status(401).json({ status: "error", message: "Invalid Reseller Key" });
         }
-        if (resellerData.status === "PAUSED") {
-            return res.status(403).json({ status: "error", message: "Reseller Access Revoked" });
-        }
-        if (resellerData.status === "UNUSED") {
-            return res.status(403).json({ status: "error", message: "Please activate your reseller key first" });
-        }
+        if (resellerData.status === "PAUSED") return res.status(403).json({ status: "error", message: "Reseller Access Revoked" });
+        if (resellerData.status === "UNUSED") return res.status(403).json({ status: "error", message: "Please activate your reseller key first" });
         if (resellerData.status === "EXPIRED" || (resellerData.status === "ACTIVE" && new Date() > resellerData.expires)) {
             return res.status(403).json({ status: "error", message: "Your Key Expired" });
         }
@@ -223,20 +194,9 @@ app.post('/api/reseller-generate', async (req, res) => {
         let key, newKey;
         for (let attempt = 0; attempt < 5; attempt++) {
             key = `CODEX-${generateRandomString(4)}-${generateRandomString(4)}`;
-            newKey = new LicenseKey({ 
-                key, 
-                duration: validation.duration, 
-                unit: validation.unit, 
-                source: "RESELLER",
-                resellerId: resellerKey
-            });
-            try {
-                await newKey.save();
-                return res.json({ status: "success", key: key });
-            } catch (err) {
-                if (err.code === 11000) continue;
-                throw err;
-            }
+            newKey = new LicenseKey({ key, duration: validation.duration, unit: validation.unit, source: "RESELLER", resellerId: resellerKey });
+            try { await newKey.save(); return res.json({ status: "success", key: key }); }
+            catch (err) { if (err.code === 11000) continue; throw err; }
         }
         return res.status(500).json({ status: "error", message: "Failed to generate unique key" });
     } catch (err) {
@@ -245,48 +205,45 @@ app.post('/api/reseller-generate', async (req, res) => {
     }
 });
 
-// 3. CLIENT VERIFY
+// 3. CLIENT VERIFY (UPDATED with role, session_token, script_hash, features)
 app.post('/verify', async (req, res) => {
     const { key, hwid } = req.body;
-    if (!key || !hwid) {
-        return res.status(400).json({ status: "error", message: "Missing Data" });
-    }
+    if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Data" });
     if (typeof key !== 'string' || typeof hwid !== 'string') {
         return res.status(400).json({ status: "error", message: "Invalid input type" });
     }
 
     try {
         const keyData = await LicenseKey.findOne({ key: key });
-        if (!keyData) {
-            return res.status(404).json({ status: "invalid", message: "Key not found" });
-        }
+        if (!keyData) return res.status(404).json({ status: "invalid", message: "Key not found" });
+        if (keyData.status === "PAUSED") return res.status(403).json({ status: "paused", message: "Key Successfully Hold!" });
+        if (keyData.status === "EXPIRED") return res.status(403).json({ status: "expired", message: "Key expired" });
 
-        if (keyData.status === "PAUSED") {
-            return res.status(403).json({ status: "paused", message: "Key Successfully Hold!" });
-        }
-
-        if (keyData.status === "EXPIRED") {
-            return res.status(403).json({ status: "expired", message: "Key expired" });
-        }
+        const incomingHwid = normalizeHwid(hwid);
+        const protection = buildProtectionPayload(keyData, hwid);
 
         if (keyData.status === "UNUSED") {
             keyData.expires = calculateExpiry(keyData.unit, keyData.duration);
-            keyData.hwid = normalizeHwid(hwid);
+            keyData.hwid = incomingHwid;
             keyData.status = "ACTIVE";
             if (!keyData.resellerId) keyData.resellerId = key;
+            keyData.sessionToken = protection.session_token;
+            keyData.role = protection.role;
             await keyData.save();
 
-            return res.json({ 
-                status: "success", 
-                message: "Key activated!", 
-                expires: formatExpiryPHT(keyData.expires) 
+            return res.json({
+                status: "success",
+                message: "Key activated!",
+                expires: formatExpiryPHT(keyData.expires),
+                role: protection.role,
+                session_token: protection.session_token,
+                script_hash: protection.script_hash,
+                features: protection.features
             });
         }
 
         if (keyData.status === "ACTIVE") {
             const savedHwid = normalizeHwid(keyData.hwid);
-            const incomingHwid = normalizeHwid(hwid);
-
             if (savedHwid !== incomingHwid) {
                 if (isTempHwid(keyData.hwid)) {
                     keyData.hwid = incomingHwid;
@@ -295,17 +252,24 @@ app.post('/verify', async (req, res) => {
                     return res.status(403).json({ status: "hwid_mismatch", message: "Key locked to another device" });
                 }
             }
-
             if (new Date() > keyData.expires) {
                 keyData.status = "EXPIRED";
                 await keyData.save();
                 return res.status(403).json({ status: "expired", message: "Key expired" });
             }
 
-            return res.json({ 
-                status: "success", 
-                message: "Valid", 
-                expires: formatExpiryPHT(keyData.expires) 
+            keyData.sessionToken = protection.session_token;
+            keyData.role = protection.role;
+            await keyData.save();
+
+            return res.json({
+                status: "success",
+                message: "Valid",
+                expires: formatExpiryPHT(keyData.expires),
+                role: protection.role,
+                session_token: protection.session_token,
+                script_hash: protection.script_hash,
+                features: protection.features
             });
         }
 
@@ -319,27 +283,17 @@ app.post('/verify', async (req, res) => {
 // 4. RESELLER VERIFY
 app.post('/verify-reseller', async (req, res) => {
     const { key, hwid } = req.body;
-    if (!key || !hwid) {
-        return res.status(400).json({ status: "error", message: "Missing Key or Device ID" });
-    }
+    if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Key or Device ID" });
     if (typeof key !== 'string' || typeof hwid !== 'string') {
         return res.status(400).json({ status: "error", message: "Invalid input type" });
     }
 
     try {
         const keyData = await LicenseKey.findOne({ key: key });
-        if (!keyData) {
-            return res.status(404).json({ status: "invalid", message: "Key not found" });
-        }
-        if (keyData.source !== "MAIN") {
-            return res.status(403).json({ status: "error", message: "Not a Main Key" });
-        }
-        if (keyData.status === "PAUSED") {
-            return res.status(403).json({ status: "paused", message: "Key is paused" });
-        }
-        if (keyData.status === "EXPIRED") {
-            return res.status(403).json({ status: "expired", message: "Your Key Expired" });
-        }
+        if (!keyData) return res.status(404).json({ status: "invalid", message: "Key not found" });
+        if (keyData.source !== "MAIN") return res.status(403).json({ status: "error", message: "Not a Main Key" });
+        if (keyData.status === "PAUSED") return res.status(403).json({ status: "paused", message: "Key is paused" });
+        if (keyData.status === "EXPIRED") return res.status(403).json({ status: "expired", message: "Your Key Expired" });
 
         const incomingHwid = normalizeHwid(hwid);
 
@@ -351,7 +305,6 @@ app.post('/verify-reseller', async (req, res) => {
             await keyData.save();
         } else if (keyData.status === "ACTIVE") {
             const savedHwid = normalizeHwid(keyData.hwid);
-
             if (savedHwid !== incomingHwid) {
                 if (isTempHwid(keyData.hwid)) {
                     keyData.hwid = incomingHwid;
@@ -360,7 +313,6 @@ app.post('/verify-reseller', async (req, res) => {
                     return res.status(403).json({ status: "hwid_mismatch", message: "Key locked to another device" });
                 }
             }
-
             if (new Date() > keyData.expires) {
                 keyData.status = "EXPIRED";
                 await keyData.save();
@@ -370,9 +322,9 @@ app.post('/verify-reseller', async (req, res) => {
             return res.status(403).json({ status: "error", message: "Invalid key status" });
         }
 
-        const oldResellerKey = await LicenseKey.findOne({ 
-            hwid: incomingHwid, 
-            source: "MAIN", 
+        const oldResellerKey = await LicenseKey.findOne({
+            hwid: incomingHwid,
+            source: "MAIN",
             key: { $ne: key },
             status: { $in: ["ACTIVE", "EXPIRED"] }
         });
@@ -403,15 +355,10 @@ app.get('/list', async (req, res) => {
         const formattedData = {};
         keys.forEach(k => {
             formattedData[k.key] = {
-                hwid: k.hwid, 
-                status: k.status, 
-                duration: k.duration, 
-                unit: k.unit,
-                expires: k.expires, 
-                pausedTimeLeft: k.pausedTimeLeft, 
+                hwid: k.hwid, status: k.status, duration: k.duration, unit: k.unit,
+                expires: k.expires, pausedTimeLeft: k.pausedTimeLeft,
                 createdAt: k.createdAt ? k.createdAt.getTime() : 0,
-                source: k.source || "MAIN", 
-                resellerId: k.resellerId 
+                source: k.source || "MAIN", resellerId: k.resellerId
             };
         });
         res.json(formattedData);
@@ -424,32 +371,20 @@ app.get('/list', async (req, res) => {
 // 6. LIST RESELLER KEYS
 app.get('/list-reseller', async (req, res) => {
     const { resellerKey } = req.query;
-    if (!resellerKey) {
-        return res.status(400).json({ status: "error", message: "Missing Reseller Key" });
-    }
-    
+    if (!resellerKey) return res.status(400).json({ status: "error", message: "Missing Reseller Key" });
     try {
         const resellerData = await LicenseKey.findOne({ key: resellerKey });
         if (!resellerData || resellerData.source !== "MAIN") {
             return res.status(404).json({ status: "error", message: "Reseller not found" });
         }
-
-        const keys = await LicenseKey.find({ 
-            source: "RESELLER", 
-            resellerId: resellerKey
-        }).select('key hwid status duration unit expires pausedTimeLeft createdAt source').lean();
-
+        const keys = await LicenseKey.find({ source: "RESELLER", resellerId: resellerKey })
+            .select('key hwid status duration unit expires pausedTimeLeft createdAt source').lean();
         const formattedData = {};
         keys.forEach(k => {
             formattedData[k.key] = {
-                hwid: k.hwid, 
-                status: k.status, 
-                duration: k.duration, 
-                unit: k.unit,
-                expires: k.expires, 
-                pausedTimeLeft: k.pausedTimeLeft, 
-                createdAt: k.createdAt ? k.createdAt.getTime() : 0,
-                source: k.source
+                hwid: k.hwid, status: k.status, duration: k.duration, unit: k.unit,
+                expires: k.expires, pausedTimeLeft: k.pausedTimeLeft,
+                createdAt: k.createdAt ? k.createdAt.getTime() : 0, source: k.source
             };
         });
         res.json(formattedData);
@@ -462,39 +397,30 @@ app.get('/list-reseller', async (req, res) => {
 // 7. TOGGLE PAUSE
 app.get('/toggle-pause', async (req, res) => {
     const { password, key } = req.query;
-    if (!safeCompare(password, ADMIN_PASSWORD)) {
-        return res.status(401).json({ status: "error", message: "Invalid Admin Password" });
-    }
-    if (!key) {
-        return res.status(400).json({ status: "error", message: "Missing key" });
-    }
+    if (!safeCompare(password, ADMIN_PASSWORD)) return res.status(401).json({ status: "error", message: "Invalid Admin Password" });
+    if (!key) return res.status(400).json({ status: "error", message: "Missing key" });
 
     try {
         const keyData = await LicenseKey.findOne({ key: key });
-        if (!keyData) {
-            return res.status(404).json({ status: "error", message: "Key not found" });
-        }
+        if (!keyData) return res.status(404).json({ status: "error", message: "Key not found" });
 
         if (keyData.status === "ACTIVE") {
             let timeLeft = new Date(keyData.expires) - new Date();
             if (timeLeft < 0) timeLeft = 0;
-            keyData.pausedTimeLeft = timeLeft; 
+            keyData.pausedTimeLeft = timeLeft;
             keyData.status = "PAUSED";
             await keyData.save();
             return res.json({ status: "success", message: "Key Successfully Hold!" });
         } else if (keyData.status === "PAUSED") {
-            if (keyData.pausedTimeLeft == null) {
-                return res.status(500).json({ status: "error", message: "Corrupted pause state" });
-            }
-            let newExpires = new Date(); 
+            if (keyData.pausedTimeLeft == null) return res.status(500).json({ status: "error", message: "Corrupted pause state" });
+            let newExpires = new Date();
             newExpires.setMilliseconds(newExpires.getMilliseconds() + keyData.pausedTimeLeft);
-            keyData.expires = newExpires; 
-            keyData.pausedTimeLeft = null; 
+            keyData.expires = newExpires;
+            keyData.pausedTimeLeft = null;
             keyData.status = "ACTIVE";
             await keyData.save();
             return res.json({ status: "success", message: "Key Successfully Resumed!" });
         }
-
         return res.json({ status: "error", message: `Cannot pause ${keyData.status} key` });
     } catch (err) {
         console.error("Toggle-pause error:", err);
@@ -505,26 +431,15 @@ app.get('/toggle-pause', async (req, res) => {
 // 8. DELETE KEY
 app.get('/delete', async (req, res) => {
     const { password, key } = req.query;
-    if (!safeCompare(password, ADMIN_PASSWORD)) {
-        return res.status(401).json({ status: "error", message: "Invalid Admin Password" });
-    }
-    if (!key) {
-        return res.status(400).json({ status: "error", message: "Missing key" });
-    }
+    if (!safeCompare(password, ADMIN_PASSWORD)) return res.status(401).json({ status: "error", message: "Invalid Admin Password" });
+    if (!key) return res.status(400).json({ status: "error", message: "Missing key" });
 
     try {
         const keyData = await LicenseKey.findOne({ key: key });
-        if (!keyData) {
-            return res.status(404).json({ status: "error", message: "Not found" });
-        }
-
+        if (!keyData) return res.status(404).json({ status: "error", message: "Not found" });
         if (keyData.source === "MAIN") {
-            await LicenseKey.deleteMany({ 
-                source: "RESELLER", 
-                resellerId: key 
-            });
+            await LicenseKey.deleteMany({ source: "RESELLER", resellerId: key });
         }
-
         await LicenseKey.findOneAndDelete({ key: key });
         return res.json({ status: "success", message: "Keys Successfully Deleted" });
     } catch (err) {
@@ -536,21 +451,13 @@ app.get('/delete', async (req, res) => {
 // 9. GET LATEST SCRIPT
 app.post('/get-latest-script', async (req, res) => {
     const { key, hwid } = req.body;
-    if (!key || !hwid) {
-        return res.status(400).json({ status: "error", message: "Missing Data" });
-    }
+    if (!key || !hwid) return res.status(400).json({ status: "error", message: "Missing Data" });
 
     try {
         const keyData = await LicenseKey.findOne({ key: key });
-        if (!keyData) {
-            return res.status(404).json({ status: "error", message: "Key not found" });
-        }
-        if (keyData.status === "PAUSED") {
-            return res.status(403).json({ status: "error", message: "Key is paused" });
-        }
-        if (keyData.status === "EXPIRED") {
-            return res.status(403).json({ status: "error", message: "Key expired" });
-        }
+        if (!keyData) return res.status(404).json({ status: "error", message: "Key not found" });
+        if (keyData.status === "PAUSED") return res.status(403).json({ status: "error", message: "Key is paused" });
+        if (keyData.status === "EXPIRED") return res.status(403).json({ status: "error", message: "Key expired" });
 
         const incomingHwid = normalizeHwid(hwid);
 
@@ -582,7 +489,6 @@ app.post('/get-latest-script', async (req, res) => {
         if (!fs.existsSync(scriptPath)) {
             return res.status(500).json({ status: "error", message: "Script file not found." });
         }
-
         const scriptContent = fs.readFileSync(scriptPath, 'utf8');
         const base64Script = Buffer.from(scriptContent, 'utf8').toString('base64');
         return res.json({ status: "success", script: base64Script });
@@ -592,15 +498,8 @@ app.post('/get-latest-script', async (req, res) => {
     }
 });
 
-// ============================================================
-// 7. HEALTH CHECK & ERROR HANDLERS
-// ============================================================
 app.get('/health', (req, res) => {
-    res.json({ 
-        status: 'ok', 
-        timestamp: Date.now(),
-        mongoState: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected'
-    });
+    res.json({ status: 'ok', timestamp: Date.now(), mongoState: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected' });
 });
 
 app.use((err, req, res, next) => {
@@ -611,9 +510,6 @@ app.use((err, req, res, next) => {
 process.on('unhandledRejection', (err) => console.error('Unhandled Rejection:', err));
 process.on('uncaughtException', (err) => console.error('Uncaught Exception:', err));
 
-// ============================================================
-// 8. START SERVER
-// ============================================================
 const PORT = process.env.PORT || 10000;
 const server = app.listen(PORT, () => console.log(`🚀 Main Server running on port ${PORT}`));
 
